@@ -1259,6 +1259,9 @@ class Game:
         self.killmark = 0.0
         self.spectate_idx = 0
         self.mouse_down = False
+        self.scope_on = False
+        self.scope_zoom = 1.85
+        self.world_buf = None
         self.new_match()
 
     # ---------- матч и раунды ----------
@@ -1294,6 +1297,7 @@ class Game:
         self.enemy_pings = []
         self.blood_surface.fill((0, 0, 0, 0))
         self.buy_open = False
+        self.scope_on = False
         ct_sp = random.sample(self.map.ct_spawns, min(5, len(self.map.ct_spawns)))
         t_sp = random.sample(self.map.t_spawns, min(5, len(self.map.t_spawns)))
         ci = ti = 0
@@ -1446,6 +1450,8 @@ class Game:
         spread = min(spread, 0.22)
         if p.is_bot:
             spread *= 0.9
+        if p is self.human and self.is_scoped():
+            spread *= 0.3
         base_ang = p.angle
         for _ in range(w["pellets"]):
             a = base_ang + random.uniform(-spread, spread)
@@ -1624,6 +1630,8 @@ class Game:
     # ---------- обновление ----------
     def update(self, dt):
         self.time += dt
+        if self.human.current != "awp" or not self.human.alive:
+            self.scope_on = False
         if self.notice_t > 0:
             self.notice_t -= dt
         if self.hitmark > 0:
@@ -1848,8 +1856,15 @@ class Game:
             elif ct == 0:
                 self.end_round("T", "Все бойцы спецназа погибли")
 
+    def is_scoped(self):
+        return bool(self.scope_on and self.human.alive and self.human.current == "awp"
+                    and self.state in ("live", "freeze") and not self.buy_open and not self.paused)
+
     def mouse_world(self):
         m = Vector2(pygame.mouse.get_pos())
+        if self.is_scoped():
+            center = Vector2(SCREEN_W / 2, SCREEN_H / 2)
+            return self.cam + center + (m - center) / self.scope_zoom
         return m + self.cam
 
     def update_camera(self, dt):
@@ -1866,23 +1881,30 @@ class Game:
 
     # ---------- отрисовка ----------
     def draw(self, surf):
+        scoped = self.is_scoped()
+        if scoped:
+            if self.world_buf is None:
+                self.world_buf = pygame.Surface((SCREEN_W, SCREEN_H))
+            target = self.world_buf
+        else:
+            target = surf
         cam = Vector2(self.cam)
         if self.shake > 0:
             cam += Vector2(random.uniform(-self.shake, self.shake), random.uniform(-self.shake, self.shake))
         self.view_cam = cam
         view = pygame.Rect(int(cam.x), int(cam.y), SCREEN_W, SCREEN_H)
         view = view.clip(pygame.Rect(0, 0, self.map.pixel_w, self.map.pixel_h))
-        surf.fill((20, 22, 26))
-        surf.blit(self.map.surface, (0, 0), view)
-        surf.blit(self.blood_surface, (0, 0), view)
-        self.bomb.draw(surf, cam, self)
+        target.fill((20, 22, 26))
+        target.blit(self.map.surface, (0, 0), view)
+        target.blit(self.blood_surface, (0, 0), view)
+        self.bomb.draw(target, cam, self)
         for g in self.grenades:
-            g.draw(surf, cam)
+            g.draw(target, cam)
         for r in self.ragdolls:
-            r.draw(surf, cam)
+            r.draw(target, cam)
         for p in self.players:
             if p.alive:
-                self.draw_player(surf, p, cam)
+                self.draw_player(target, p, cam)
         fx = pygame.Surface((SCREEN_W, SCREEN_H), pygame.SRCALPHA)
         for s in self.smokes:
             self.draw_smoke(fx, s, cam)
@@ -1897,8 +1919,15 @@ class Game:
         for pt in self.particles:
             p = pt[0] - cam
             if -20 < p.x < SCREEN_W + 20 and -20 < p.y < SCREEN_H + 20:
-                pygame.draw.circle(surf, pt[4], (int(p.x), int(p.y)), max(1, int(pt[3])))
-        surf.blit(fx, (0, 0))
+                pygame.draw.circle(target, pt[4], (int(p.x), int(p.y)), max(1, int(pt[3])))
+        target.blit(fx, (0, 0))
+        if scoped:
+            zw = max(2, int(SCREEN_W / self.scope_zoom))
+            zh = max(2, int(SCREEN_H / self.scope_zoom))
+            rect = pygame.Rect(SCREEN_W // 2 - zw // 2, SCREEN_H // 2 - zh // 2, zw, zh)
+            scaled = pygame.transform.smoothscale(target.subsurface(rect), (SCREEN_W, SCREEN_H))
+            surf.blit(scaled, (0, 0))
+            self.draw_scope(surf)
         if self.human.flash > 0:
             alpha = int(clamp(self.human.flash * 150, 0, 255))
             overlay = pygame.Surface((SCREEN_W, SCREEN_H), pygame.SRCALPHA)
@@ -1909,6 +1938,26 @@ class Game:
             overlay.fill((190, 0, 0, int(self.human.hurt * 170)))
             surf.blit(overlay, (0, 0))
         self.draw_hud(surf)
+
+    def draw_scope(self, surf):
+        cx, cy = SCREEN_W // 2, SCREEN_H // 2
+        radius = int(min(SCREEN_W, SCREEN_H) * 0.44)
+        mask = pygame.Surface((SCREEN_W, SCREEN_H), pygame.SRCALPHA)
+        mask.fill((0, 0, 0, 255))
+        pygame.draw.circle(mask, (0, 0, 0, 0), (cx, cy), radius)
+        surf.blit(mask, (0, 0))
+        pygame.draw.circle(surf, (8, 8, 10), (cx, cy), radius + 8, 10)
+        pygame.draw.circle(surf, (45, 45, 48), (cx, cy), radius + 2, 2)
+        pygame.draw.line(surf, (18, 18, 20), (cx - radius, cy), (cx + radius, cy), 2)
+        pygame.draw.line(surf, (18, 18, 20), (cx, cy - radius), (cx, cy + radius), 2)
+        for i in range(1, 6):
+            off = i * radius // 6
+            for dx, dy in ((off, 0), (-off, 0), (0, off), (0, -off)):
+                pygame.draw.circle(surf, (18, 18, 20), (cx + dx, cy + dy), 2)
+        pygame.draw.circle(surf, (120, 30, 25), (cx, cy), 3)
+        zoom_text = "x%.1f" % self.scope_zoom
+        draw_text(surf, self.fonts.small, zoom_text, (210, 210, 210),
+                  (cx + radius - 40, cy + radius - 24), center=True)
 
     def draw_player(self, surf, p, cam):
         sp = p.pos - cam
@@ -2081,10 +2130,13 @@ class Game:
     def draw_crosshair(self, surf):
         m = Vector2(pygame.mouse.get_pos())
         p = self.human
-        gap = 6 + p.vel.length() * 0.025
+        scoped = self.is_scoped()
+        gap = (4 if scoped else 6) + p.vel.length() * 0.025
         if p.current not in GRENADES and p.current != "knife":
             gap += p.weapon.heat * 1.6
         col = (250, 90, 75) if self.hitmark > 0 or self.killmark > 0 else (210, 220, 210)
+        if scoped:
+            col = (250, 90, 75)
         for dx, dy in ((1, 0), (-1, 0), (0, 1), (0, -1)):
             pygame.draw.line(surf, col, (m.x + dx * gap, m.y + dy * gap),
                              (m.x + dx * (gap + 7), m.y + dy * (gap + 7)), 2)
@@ -2228,7 +2280,14 @@ class Game:
                 self.human.trigger_clicked = True
         if event.type == pygame.MOUSEBUTTONUP and event.button == 1:
             self.mouse_down = False
+        if event.type == pygame.MOUSEBUTTONDOWN and event.button == 3:
+            if not self.paused and self.human.alive and self.human.current == "awp" and not self.buy_open:
+                self.scope_on = not self.scope_on
+                self.audio.play("ui")
         if event.type == pygame.MOUSEWHEEL and self.human.alive and not self.buy_open and not self.paused:
+            if self.is_scoped():
+                self.scope_zoom = clamp(self.scope_zoom + (0.15 if event.y > 0 else -0.15), 1.4, 3.0)
+                return None
             owned = [w for w in (self.human.slots[2], self.human.slots[1], "knife") if w]
             owned += [g for g in GRENADES if self.human.grenades[g] > 0]
             if owned:
@@ -2300,7 +2359,9 @@ class Menu:
             "Shift — тихий шаг, E — бомба",
             "1/2/3 — оружие, 4/5/6 — гранаты",
             "B — закупка, Tab — счёт, Esc — пауза",
-            "Колесо мыши — смена оружия",
+            "Колесо мыши — смена оружия / зум AWP",
+            "ПКМ — оптический прицел AWP",
+            "F11 — полноэкранный режим",
             "Пробел после смерти — наблюдение",
         ]
         y = 368
@@ -2354,6 +2415,16 @@ def selftest():
     game.throw_grenade(p, "smoke", p.pos + Vector2(400, 100))
     p.grenades["flash"] = 1
     game.throw_grenade(p, "flash", p.pos + Vector2(200, 200))
+    # оптика AWP
+    p.give("awp")
+    p.current = "awp"
+    game.scope_on = True
+    assert game.is_scoped()
+    game.mouse_world()
+    game.draw(screen)
+    game.scope_zoom = 2.4
+    game.draw(screen)
+    game.scope_on = False
     # бомба
     t = next(q for q in game.players if q.team == "T")
     game.bomb.carrier = t
